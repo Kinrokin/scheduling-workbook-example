@@ -148,3 +148,85 @@ class SchedulingExampleTest(unittest.TestCase):
         source["periods"][-1]["slot"]="AM"; path.write_text(json.dumps(source))
         self.edit(self.week,lambda b:b["Week"].__setitem__("D13","AM"))
         self.assertIn("Duplicate assignment",self.week_cmd("review","--source",path,ok=False)["error"])
+
+    def test_fresh_restoration_requires_current_review_and_retains_all_decisions(self):
+        original = self.week.read_bytes()
+        self.assertEqual(self.week_cmd("history")["approvals"], [])
+        self.assertFalse(self.db.exists())
+        a1 = self.week_cmd()["snapshot"]
+        first = self.approve(a1, "WK-07")
+        self.release(a1)
+        self.edit(self.week, lambda b: b["Week"].__setitem__("G6", "FIC-C"))
+        b1 = self.week_cmd()["snapshot"]
+        second = self.approve(b1, "WK-07")
+        self.week.write_bytes(original)
+        self.approve(a1, "WK-07", ok=False)
+        self.release(a1, ok=False)
+        restore = self.week_cmd()["snapshot"]
+        self.assertNotEqual(restore, a1)
+        self.approve(restore, ok=False)  # The Sunday gap still needs consent.
+        self.release(restore, ok=False)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            approvals = list(pool.map(lambda _: self.approve(restore, "WK-07"), range(2)))
+        self.assertEqual(approvals[0], approvals[1])
+        self.assertNotEqual(approvals[0]["approval_id"], first["approval_id"])
+        self.assertEqual(approvals[0]["open"], {"WK-07": 1})
+        released = self.release(approvals[0]["snapshot"])
+        self.assertFalse(released["already_released"])
+        self.assertEqual(released["content_snapshot"], a1.partition("@")[0])
+        self.assertTrue(self.release(released["snapshot"])["already_released"])
+        self.assertEqual(self.approve(self.week_cmd()["snapshot"], "WK-07")["approval_id"],
+                         approvals[0]["approval_id"])
+        self.approve(a1, "WK-07", ok=False)
+        self.release(a1, ok=False)
+        history = self.week_cmd("history")["approvals"]
+        self.assertEqual([r["approval_id"] for r in history],
+                         [first["approval_id"], second["approval_id"], approvals[0]["approval_id"]])
+        self.assertEqual([r["previous_approval"] for r in history],
+                         ["initial", first["approval_id"], second["approval_id"]])
+        self.assertEqual([r["current"] for r in history], [False, False, True])
+        self.assertEqual([r["released"] for r in history], [True, False, True])
+        self.assertEqual(history[0]["content_snapshot"], history[2]["content_snapshot"])
+
+    def test_unsubmitted_sibling_stays_stale_after_aba(self):
+        original = self.week.read_bytes()
+        a1 = self.week_cmd()["snapshot"]
+        self.approve(a1, "WK-07")
+        self.edit(self.week, lambda b: b["Week"].__setitem__("G6", None))
+        c = self.week.read_bytes()
+        c1 = self.week_cmd()["snapshot"]
+        self.edit(self.week, lambda b: b["Week"].__setitem__("G6", "FIC-C"))
+        self.approve(self.week_cmd()["snapshot"], "WK-07")
+        self.week.write_bytes(original)
+        self.approve(self.week_cmd()["snapshot"], "WK-07")
+        self.week.write_bytes(c)
+        self.assertIn("approved roster changed", self.approve(c1, "WK-01", "WK-07", ok=False)["error"])
+        self.assertEqual(len(self.week_cmd("history")["approvals"]), 3)
+        self.approve(self.week_cmd()["snapshot"], "WK-01", "WK-07")
+
+    def test_existing_ledger_keeps_original_reviewer_payload_and_release(self):
+        original = self.week.read_bytes()
+        roster = self.week_cmd()
+        content = roster["snapshot"].partition("@")[0]
+        roster["snapshot"] = content
+        encoded_roster = json.dumps(roster, sort_keys=True)
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TABLE approvals(snapshot TEXT PRIMARY KEY, reviewer TEXT NOT NULL, "
+                       "roster TEXT NOT NULL, released INTEGER NOT NULL)")
+            db.execute("CREATE TABLE current_week(week_start TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
+            db.execute("INSERT INTO approvals VALUES(?, 'Original reviewer', ?, 1)", (content, encoded_roster))
+            db.execute("INSERT INTO current_week VALUES(?, ?)", (roster["week_start"], content))
+        history = self.week_cmd("history")["approvals"]
+        self.assertIsNone(history[0]["previous_approval"])
+        self.assertTrue(self.release(content + "@initial")["already_released"])
+        self.edit(self.week, lambda b: b["Week"].__setitem__("G6", "FIC-C"))
+        self.approve(self.week_cmd()["snapshot"], "WK-07")
+        self.week.write_bytes(original)
+        self.approve(self.week_cmd()["snapshot"], "WK-07")
+        self.release(content, ok=False)
+        self.approve(content + "@initial", "WK-07", ok=False)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT reviewer, roster, released FROM approvals WHERE snapshot=?",
+                                        (content,)).fetchone(), ("Original reviewer", encoded_roster, 1))
+        restored = self.week_cmd("history")["approvals"]
+        self.assertEqual([r["previous_approval"] for r in restored], [None, content, restored[1]["approval_id"]])
