@@ -1,0 +1,69 @@
+{
+  "scope": "Fictional seven-day exercise",
+  "start": "2030-01-07",
+  "staff": {
+    "FIC-A": [
+      "Guide"
+    ],
+    "FIC-B": [
+      "Guide"
+    ],
+    "FIC-C": [
+      "Guide"
+    ],
+    "FIC-D": [
+      "Lead"
+    ]
+  },
+  "periods": [
+    {
+      "id": "WK-01",
+      "date": "2030-01-07",
+      "slot": "AM",
+      "role": "Guide",
+      "required": 1
+    },
+    {
+      "id": "WK-02",
+      "date": "2030-01-08",
+      "slot": "AM",
+      "role": "Guide",
+      "required": 1
+    },
+    {
+      "id": "WK-03",
+      "date": "2030-01-09",
+      "slot": "AM",
+      "role": "Guide",
+      "required": 1
+    },
+    {
+      "id": "WK-04",
+      "date": "2030-01-10",
+      "slot": "AM",
+      "role": "Guide",
+      "required": 1
+    },
+    {
+      "id": "WK-05",
+      "date": "2030-01-11",
+      "slot": "AM",
+      "role": "Guide",
+      "required": 1
+    },
+    {
+      "id": "WK-06",
+      "date": "2030-01-12",
+      "slot": "AM",
+      "role": "Guide",
+      "required": 1
+    },
+    {
+      "id": "WK-07",
+      "date": "2030-01-13",
+      "slot": "AM",
+      "role": "Lead",
+      "required": 1
+    }
+  ]
+}
