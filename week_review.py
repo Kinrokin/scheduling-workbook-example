@@ -112,45 +112,107 @@ def review_snapshot(roster, ledger):
     return roster["snapshot"] + "@" + (current[0] if current else "initial")
 
 
+def approval_key(content, predecessor):
+    # A repeated transport request names the same decision. Restoring the same
+    # file after another approval names a different decision.
+    key = f"roster-approval-v2:{content}@{predecessor}".encode()
+    return "r2-" + hashlib.sha256(key).hexdigest()
+
+
+def ensure_ledger(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS approvals
+                (snapshot TEXT PRIMARY KEY, reviewer TEXT NOT NULL, roster TEXT NOT NULL,
+                 released INTEGER NOT NULL, previous_approval TEXT)""")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(approvals)")}
+    if "previous_approval" not in columns:
+        # Old rows retain their keys, reviewer, payload and release state.
+        db.execute("ALTER TABLE approvals ADD COLUMN previous_approval TEXT")
+    db.execute("CREATE TABLE IF NOT EXISTS current_week (week_start TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
+
+
+def approval_history(week, ledger):
+    """Return the fictional week’s decisions without creating or modifying a ledger."""
+    require(ledger is not None, "Supply --ledger to read approval history")
+    history = []
+    if Path(ledger).exists():
+        db = sqlite3.connect(Path(ledger).resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            db.execute("BEGIN")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(approvals)")}
+            if columns:
+                parent = "previous_approval" if "previous_approval" in columns else "NULL"
+                head = db.execute("SELECT snapshot FROM current_week WHERE week_start=?", (week,)).fetchone()
+                for key, reviewer, raw, released, previous in db.execute(
+                    f"SELECT snapshot, reviewer, roster, released, {parent} FROM approvals ORDER BY rowid"
+                ):
+                    roster = json.loads(raw)
+                    if roster["week_start"] == week:
+                        history.append({"approval_id": key, "previous_approval": previous,
+                                        "content_snapshot": roster["snapshot"], "reviewer": reviewer,
+                                        "released": bool(released), "current": bool(head and head[0] == key),
+                                        "open": roster["open"]})
+        finally:
+            db.close()
+    return {"week_start": week, "approvals": history}
+
+
 def transition(action, roster, db_path, snapshot, reviewer=None, open_periods=()):
-    snapshot, _, previous = snapshot.partition("@")
-    require(snapshot == roster["snapshot"], "Reviewed snapshot is stale. Review the current workbook and source.")
+    content, _, previous = snapshot.partition("@")
+    require(content == roster["snapshot"], "Reviewed snapshot is stale. Review the current workbook and source.")
+    require(action in {"approve", "release"}, "Unknown roster transition")
     if action == "approve":
         require(bool(reviewer and reviewer.strip()), "A reviewer name is required")
+        reviewer = reviewer.strip()
         require(sorted(open_periods) == sorted(roster["open"]), "Explicitly acknowledge every open period")
+
+    basis = previous or "initial"
+    proposal = approval_key(content, basis)
+    week = roster["week_start"]
     with sqlite3.connect(db_path) as db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""CREATE TABLE IF NOT EXISTS approvals
-                    (snapshot TEXT PRIMARY KEY, reviewer TEXT NOT NULL, roster TEXT NOT NULL, released INTEGER NOT NULL)""")
-        record = db.execute("SELECT reviewer, roster, released FROM approvals WHERE snapshot=?", (snapshot,)).fetchone()
-        db.execute("CREATE TABLE IF NOT EXISTS current_week (week_start TEXT PRIMARY KEY, snapshot TEXT NOT NULL)")
-        week = roster["week_start"]
-        head = db.execute("SELECT snapshot FROM current_week WHERE week_start=?", (week,)).fetchone()
-        if record:
-            require(head and head[0] == snapshot, "This reviewed edition was superseded for the week")
+        ensure_ledger(db)
+        head = db.execute("""SELECT c.snapshot, a.reviewer, a.roster, a.released
+                            FROM current_week c LEFT JOIN approvals a ON a.snapshot=c.snapshot
+                            WHERE c.week_start=?""", (week,)).fetchone()
+        if head:
+            require(head[2] is not None, "Current approval is missing from the ledger")
+        head_key = head[0] if head else "initial"
+        # Old ledgers keyed their one approval of each unique edition by content.
+        # A legacy receipt remains usable only while that exact decision is current.
+        same_decision = head and (
+            head_key == proposal or head_key == content
+            or (basis == head_key and json.loads(head[2])["snapshot"] == content)
+        )
+        if same_decision:
+            require(json.loads(head[2]) == roster, "Stored approval and current roster differ")
+            decision, owner, _, released = head
+            if action == "approve":
+                require(owner == reviewer, "Snapshot already approved by a different reviewer")
+        else:
+            retired = db.execute("SELECT 1 FROM approvals WHERE snapshot=?", (proposal,)).fetchone()
+            if action == "release":
+                retired = retired or db.execute("SELECT 1 FROM approvals WHERE snapshot=?", (content,)).fetchone()
+            require(not retired, "This reviewed edition was superseded for the week")
+            require(action == "approve", "Exact current snapshot has no approval")
+            require(basis == head_key, "The approved roster changed. Review the proposed workbook again with --ledger.")
+            decision, owner, released = proposal, reviewer, False
+            db.execute("""INSERT INTO approvals (snapshot, reviewer, roster, released, previous_approval)
+                          VALUES (?, ?, ?, 0, ?)""", (decision, owner, json.dumps(roster, sort_keys=True), basis))
+            db.execute("""INSERT INTO current_week VALUES (?, ?) ON CONFLICT(week_start)
+                          DO UPDATE SET snapshot=excluded.snapshot""", (week, decision))
+
         if action == "approve":
-            if not record:
-                expected = head[0] if head else "initial"
-                require((previous or "initial") == expected,
-                        "The approved roster changed. Review the proposed workbook again with --ledger.")
-                db.execute("""INSERT INTO current_week VALUES (?, ?) ON CONFLICT(week_start)
-                           DO UPDATE SET snapshot=excluded.snapshot""", (week, snapshot))
-                db.execute("INSERT INTO approvals VALUES (?, ?, ?, 0)",
-                           (snapshot, reviewer.strip(), json.dumps(roster, sort_keys=True)))
-            else:
-                require(record[0] == reviewer.strip(), "Snapshot already approved by a different reviewer")
-            return {"status":"released" if record and record[2] else "approved", "snapshot":snapshot,
-                    "reviewer":reviewer.strip(), "open":roster["open"]}
-        require(action == "release" and record is not None, "Exact current snapshot has no approval")
-        require(json.loads(record[1]) == roster, "Stored approval and current roster differ")
-        if not record[2]:
-            db.execute("UPDATE approvals SET released=1 WHERE snapshot=?", (snapshot,))
-        return {"status":"released", "already_released":bool(record[2]), "reviewer":record[0], **roster}
+            return {"status": "released" if released else "approved", "snapshot": snapshot,
+                    "content_snapshot": content, "approval_id": decision, "reviewer": owner, "open": roster["open"]}
+        if not released:
+            db.execute("UPDATE approvals SET released=1 WHERE snapshot=?", (decision,))
+        return {"status": "released", "already_released": bool(released), "reviewer": owner,
+                "approval_id": decision, **roster, "snapshot": snapshot, "content_snapshot": content}
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action",choices=("review","approve","release"))
+    cli.add_argument("action",choices=("review","approve","release","history"))
     cli.add_argument("--book",type=Path,default=BASE/"synthetic-week.xlsx")
     cli.add_argument("--source",type=Path,default=BASE/"week-source.json")
     cli.add_argument("--ledger",type=Path,help="Local SQLite file for approval and release")
@@ -162,6 +224,8 @@ def main():
         result=inspect_week(args.book,args.source)
         if args.action=="review":
             result["snapshot"]=review_snapshot(result,args.ledger)
+        elif args.action == "history":
+            result = approval_history(result["week_start"], args.ledger)
         else:
             require(args.ledger is not None and args.snapshot, "Supply --ledger and --snapshot")
             result=transition(args.action,result,args.ledger,args.snapshot,args.reviewer,args.accept_open)

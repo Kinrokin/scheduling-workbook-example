@@ -42,3 +42,16 @@ python week_review.py release --book synthetic-week.xlsx --ledger review.sqlite3
 Open the same ledger for each review. If two people review different replacements against the same roster, only the first approval can advance. The second reviewer can inspect the winner and review their proposal again. Retrying a completed release returns the approved roster once.
 
 This is a local scheduling example. The reviewer name is entered by the operator. The exercise records approvals in SQLite and sends no shifts to staff.
+
+### Restore a previous roster
+
+Keep a copy of the approved workbook before a temporary replacement. When the replacement ends, review the saved workbook against the current ledger, acknowledge its open periods again, and release the new approval. Use the original independent register as well if it changed during the temporary arrangement.
+
+```sh
+python week_review.py review --book original-week.xlsx --ledger review.sqlite3
+python week_review.py approve --book original-week.xlsx --ledger review.sqlite3 --snapshot NEW_SNAPSHOT --reviewer "Demo reviewer" --accept-open WK-07
+python week_review.py release --book original-week.xlsx --ledger review.sqlite3 --snapshot NEW_SNAPSHOT
+python week_review.py history --book original-week.xlsx --ledger review.sqlite3
+```
+
+Replace `NEW_SNAPSHOT` with the identifier from the fresh review. The restored workbook keeps its content fingerprint and gets a new approval ID. History shows the original decision, temporary replacement and restoration in order. Each new decision records the approval it supersedes. Older ledgers retain their original reviewers, stored rosters and release states. A blank predecessor in an older record means the earlier software did not record that link.
